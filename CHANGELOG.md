@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.25](https://github.com/k88hudson/plzplz/compare/v0.0.24...v0.0.25) - 2026-12-01
+
+### Fixed
+
+- harden healthcheck, task ref cycles, hooks, and terminal output
+
 ## [0.0.24](https://github.com/k88hudson/plzplz/compare/v0.0.23...v0.0.24) - 2026-11-08
 
 ### Fixed
