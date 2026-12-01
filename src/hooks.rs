@@ -118,8 +118,13 @@ pub fn install(config: &PlzConfig, base_dir: &Path, force: bool, interactive: bo
 
     for (stage, task_names) in &stages {
         let hook_path = hooks_dir.join(stage);
+        let symlink_meta = fs::symlink_metadata(&hook_path).ok();
+        let is_symlink = symlink_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink());
+        let exists = symlink_meta.is_some();
 
-        if hook_path.exists() && !is_plz_managed(&hook_path) {
+        if exists && (is_symlink || !is_plz_managed(&hook_path)) {
             if force {
                 eprintln!("\x1b[33mOverwriting\x1b[0m existing {stage} hook");
             } else if interactive {
@@ -139,6 +144,10 @@ pub fn install(config: &PlzConfig, base_dir: &Path, force: bool, interactive: bo
                 );
                 continue;
             }
+        }
+
+        if is_symlink {
+            fs::remove_file(&hook_path)?;
         }
 
         let script = generate_hook_script(stage);
@@ -221,7 +230,7 @@ pub fn status(config: &PlzConfig, base_dir: &Path) -> Result<()> {
     let hooks_dir = find_git_hooks_dir(base_dir).ok();
 
     for (stage, task_names) in &stages {
-        let names = task_names.join(", ");
+        let names = crate::utils::sanitize_terminal(&task_names.join(", "));
         let (status_icon, suffix) = match hooks_dir.as_ref() {
             Some(d) => {
                 let p = d.join(stage);

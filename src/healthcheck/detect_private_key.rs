@@ -15,6 +15,7 @@ const PRIVATE_KEY_MARKERS: &[&[u8]] = &[
     b"BEGIN PGP PRIVATE KEY BLOCK",      // plz:ignore private-key
     b"BEGIN OpenVPN Static key V1",      // plz:ignore private-key
     b"PuTTY-User-Key-File-2",            // plz:ignore private-key
+    b"PuTTY-User-Key-File-3",            // plz:ignore private-key
 ];
 
 pub fn run(base_dir: &Path, files: &[FileEntry]) -> Result<CheckResult> {
@@ -24,11 +25,7 @@ pub fn run(base_dir: &Path, files: &[FileEntry]) -> Result<CheckResult> {
         if file.is_binary {
             continue;
         }
-        let path = base_dir.join(&file.path);
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(content) = std::fs::read(&path) else {
+        let Some(content) = file.read_bytes(base_dir) else {
             continue;
         };
         if file_is_ignored(&content, NAME) {

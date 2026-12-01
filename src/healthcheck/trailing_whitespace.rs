@@ -11,11 +11,10 @@ pub fn run(base_dir: &Path, files: &[FileEntry]) -> Result<CheckResult> {
         if file.is_binary {
             continue;
         }
-        let path = base_dir.join(&file.path);
-        if !path.is_file() {
+        let Some(bytes) = file.read_bytes(base_dir) else {
             continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        };
+        let Ok(content) = std::str::from_utf8(&bytes) else {
             continue;
         };
         if file_str_is_ignored(&content, NAME) {

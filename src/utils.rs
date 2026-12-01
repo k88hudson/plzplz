@@ -13,6 +13,48 @@ pub fn fuzzy_match(query: &str, text: &str) -> bool {
     chars.peek().is_none()
 }
 
+/// Strip ANSI escape sequences and control characters from untrusted text
+/// before printing it to the terminal.
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some(&'[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(&']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c == '\n' || c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Display width of a string once ANSI escape sequences are stripped.
 pub fn visible_width(s: &str) -> usize {
     use unicode_width::UnicodeWidthStr;
@@ -118,10 +160,11 @@ pub fn multiselect(
             let mut frame = Frame::new();
             frame.line(&format!("\x1b[36m◆\x1b[0m  {prompt}"));
             for (i, item) in items.iter().enumerate() {
+                let label = sanitize_terminal(&item.label);
                 let hint = if item.hint.is_empty() {
                     String::new()
                 } else {
-                    format!(" \x1b[2m{}\x1b[0m", item.hint)
+                    format!(" \x1b[2m{}\x1b[0m", sanitize_terminal(&item.hint))
                 };
                 let checkbox = if item.selected {
                     "\x1b[32m◼\x1b[0m"
@@ -130,14 +173,10 @@ pub fn multiselect(
                 };
                 if i == cursor {
                     frame.line(&format!(
-                        "\x1b[36m│\x1b[0m  {checkbox} \x1b[1m{}\x1b[0m{hint}",
-                        item.label
+                        "\x1b[36m│\x1b[0m  {checkbox} \x1b[1m{label}\x1b[0m{hint}"
                     ));
                 } else {
-                    frame.line(&format!(
-                        "\x1b[36m│\x1b[0m  {checkbox} {}{hint}",
-                        item.label
-                    ));
+                    frame.line(&format!("\x1b[36m│\x1b[0m  {checkbox} {label}{hint}"));
                 }
             }
             frame.line("\x1b[36m│\x1b[0m");
@@ -238,18 +277,18 @@ pub fn pick_from_list(items: &[PickItem], footer_hint: &str) -> Result<Option<us
 
             for (i, &idx) in matches.iter().enumerate() {
                 let item = &items[idx];
+                let label = sanitize_terminal(&item.label);
                 let desc = if item.description.is_empty() {
                     String::new()
                 } else {
-                    format!(" \x1b[2m{}\x1b[0m", item.description)
+                    format!(" \x1b[2m{}\x1b[0m", sanitize_terminal(&item.description))
                 };
                 if i == cursor_idx {
                     frame.line(&format!(
-                        "\x1b[36m│\x1b[0m  \x1b[36m●\x1b[0m \x1b[1m{}\x1b[0m{desc}",
-                        item.label
+                        "\x1b[36m│\x1b[0m  \x1b[36m●\x1b[0m \x1b[1m{label}\x1b[0m{desc}",
                     ));
                 } else {
-                    frame.line(&format!("\x1b[36m│\x1b[0m  ○ {}{desc}", item.label));
+                    frame.line(&format!("\x1b[36m│\x1b[0m  ○ {label}{desc}"));
                 }
             }
 
@@ -262,7 +301,8 @@ pub fn pick_from_list(items: &[PickItem], footer_hint: &str) -> Result<Option<us
             {
                 frame.line("\x1b[36m│\x1b[0m");
                 for line in preview.lines() {
-                    frame.line(&format!("\x1b[36m│\x1b[0m  \x1b[33m{line}\x1b[0m"));
+                    let clean_line = sanitize_terminal(line);
+                    frame.line(&format!("\x1b[36m│\x1b[0m  \x1b[33m{clean_line}\x1b[0m"));
                 }
             }
 

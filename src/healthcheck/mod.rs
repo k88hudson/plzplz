@@ -39,6 +39,40 @@ pub struct CheckResult {
 pub struct FileEntry {
     pub path: String,
     pub is_binary: bool,
+    skip_content: bool,
+    staged_content: Option<Vec<u8>>,
+}
+
+impl FileEntry {
+    pub(crate) fn read_bytes(&self, base_dir: &Path) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if self.skip_content {
+            return None;
+        }
+        if let Some(ref content) = self.staged_content {
+            return Some(std::borrow::Cow::Borrowed(content.as_slice()));
+        }
+        let path = base_dir.join(&self.path);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        std::fs::read(&path).ok().map(std::borrow::Cow::Owned)
+    }
+
+    pub(crate) fn byte_len(&self, base_dir: &Path) -> Option<u64> {
+        if self.skip_content {
+            return None;
+        }
+        if let Some(ref content) = self.staged_content {
+            return Some(content.len() as u64);
+        }
+        let path = base_dir.join(&self.path);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(meta.len())
+    }
 }
 
 pub const IGNORE_MARKER: &str = "plz:ignore";
@@ -81,52 +115,114 @@ pub fn file_str_is_ignored(content: &str, rule: &str) -> bool {
 }
 
 pub fn collect_files(base_dir: &Path) -> Result<Vec<FileEntry>> {
-    collect_files_inner(base_dir, false)
-}
-
-pub fn collect_staged_files(base_dir: &Path) -> Result<Vec<FileEntry>> {
-    collect_files_inner(base_dir, true)
-}
-
-fn collect_files_inner(base_dir: &Path, staged_only: bool) -> Result<Vec<FileEntry>> {
-    let args: &[&str] = if staged_only {
-        &[
-            "diff",
-            "--cached",
-            "--name-only",
-            "-z",
-            "--diff-filter=ACMR",
-        ]
-    } else {
-        &["ls-files", "-z"]
-    };
     let output = Command::new("git")
-        .args(args)
+        .args(["ls-files", "-z"])
         .current_dir(base_dir)
         .output()?;
     if !output.status.success() {
         anyhow::bail!(
-            "git {} failed: {}",
-            args[0],
+            "git ls-files failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let paths: Vec<String> = output
+
+    let entries = output
         .stdout
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
-
-    let entries = paths
-        .into_iter()
-        .map(|p| {
-            let full = base_dir.join(&p);
-            let is_binary = is_binary(&full);
-            FileEntry { path: p, is_binary }
+        .map(|path| {
+            let full = base_dir.join(&path);
+            let is_regular_file = std::fs::symlink_metadata(&full)
+                .ok()
+                .is_some_and(|m| m.is_file());
+            let is_binary = is_regular_file && is_binary(&full);
+            FileEntry {
+                path,
+                is_binary,
+                skip_content: !is_regular_file,
+                staged_content: None,
+            }
         })
         .collect();
     Ok(entries)
+}
+
+pub fn collect_staged_files(base_dir: &Path) -> Result<Vec<FileEntry>> {
+    // --no-renames ensures each entry is strictly two NUL-delimited fields: metadata then path
+    let output = Command::new("git")
+        .args([
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "--no-renames",
+            "--diff-filter=ACM",
+        ])
+        .current_dir(base_dir)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut entries = Vec::new();
+    let mut parts = output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let (Some(header_bytes), Some(path_bytes)) = (parts.next(), parts.next()) {
+        let header = String::from_utf8_lossy(header_bytes);
+        let mut fields = header.split_whitespace();
+        let _old_mode = fields.next();
+        let Some(new_mode) = fields.next() else {
+            continue;
+        };
+        let _old_oid = fields.next();
+        let Some(new_oid) = fields.next() else {
+            continue;
+        };
+
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        let is_regular_file = new_mode == "100644" || new_mode == "100755";
+
+        if !is_regular_file {
+            entries.push(FileEntry {
+                path,
+                is_binary: false,
+                skip_content: true,
+                staged_content: None,
+            });
+            continue;
+        }
+
+        let blob = Command::new("git")
+            .args(["cat-file", "blob", new_oid])
+            .current_dir(base_dir)
+            .output()?;
+        if !blob.status.success() {
+            anyhow::bail!(
+                "git cat-file failed for {}: {}",
+                path,
+                String::from_utf8_lossy(&blob.stderr)
+            );
+        }
+
+        let is_binary = is_binary_bytes(&blob.stdout);
+        entries.push(FileEntry {
+            path,
+            is_binary,
+            skip_content: false,
+            staged_content: Some(blob.stdout),
+        });
+    }
+
+    Ok(entries)
+}
+
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(1024);
+    bytes[..sample_len].contains(&0)
 }
 
 fn is_binary(path: &Path) -> bool {
@@ -138,7 +234,7 @@ fn is_binary(path: &Path) -> bool {
     let Ok(n) = file.take(1024).read(&mut buf) else {
         return false;
     };
-    buf[..n].contains(&0)
+    is_binary_bytes(&buf[..n])
 }
 
 pub fn load_section(base_dir: &Path) -> Result<Option<HealthcheckSection>> {
@@ -293,7 +389,9 @@ pub fn print_results(results: &[CheckResult]) {
                 result.description, result.name
             );
             for finding in &result.findings {
-                eprintln!("  {dim}{}: {}{reset}", finding.file, finding.detail);
+                let file = crate::utils::sanitize_terminal(&finding.file);
+                let detail = crate::utils::sanitize_terminal(&finding.detail);
+                eprintln!("  {dim}{file}: {detail}{reset}");
             }
         }
     }

@@ -423,13 +423,14 @@ pub fn print_cheatsheet() -> Result<()> {
 }
 
 fn rewrite_template(content: &str, task_name: &str) -> String {
+    let key = toml_edit::Key::new(task_name);
     let mut result = String::new();
     for line in content.lines() {
         if !result.is_empty() {
             result.push('\n');
         }
         if line.starts_with("[tasks.") {
-            result.push_str(&format!("[tasks.{task_name}]"));
+            result.push_str(&format!("[tasks.{key}]"));
         } else {
             result.push_str(line);
         }

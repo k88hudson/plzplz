@@ -62,6 +62,7 @@ pub fn run_task(
         true,
         &[],
         &new_completed_deps(),
+        &HashSet::new(),
     )
 }
 
@@ -84,6 +85,7 @@ pub fn run_task_with_args(
         true,
         extra_args,
         &new_completed_deps(),
+        &HashSet::new(),
     )
 }
 
@@ -109,6 +111,7 @@ pub fn run_group_task(
         true,
         &[],
         &new_completed_deps(),
+        &HashSet::new(),
     )
 }
 
@@ -135,6 +138,7 @@ pub fn run_group_task_with_args(
         true,
         extra_args,
         &new_completed_deps(),
+        &HashSet::new(),
     )
 }
 
@@ -144,6 +148,7 @@ fn run_dep_task(
     base_dir: &Path,
     interactive: bool,
     completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
     let task = config.tasks.get(task_name).ok_or_else(|| {
         anyhow::anyhow!("\"{task_name}\" isn't a task. Run `plz` to see all commands.")
@@ -157,6 +162,7 @@ fn run_dep_task(
         true,
         &[],
         completed,
+        active_tasks,
     )
 }
 
@@ -167,6 +173,7 @@ fn run_dep_group_task(
     base_dir: &Path,
     interactive: bool,
     completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
     let task = config.get_group_task(group_name, task_name).ok_or_else(|| {
         anyhow::anyhow!(
@@ -183,6 +190,7 @@ fn run_dep_group_task(
         true,
         &[],
         completed,
+        active_tasks,
     )
 }
 
@@ -192,6 +200,7 @@ fn run_dependencies(
     base_dir: &Path,
     interactive: bool,
     completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
     if let Some(ref deps) = task.depends {
         for dep in &deps.0 {
@@ -199,9 +208,17 @@ fn run_dependencies(
                 continue;
             }
             if let Some((group, task_name)) = dep.split_once('.') {
-                run_dep_group_task(config, group, task_name, base_dir, interactive, completed)?;
+                run_dep_group_task(
+                    config,
+                    group,
+                    task_name,
+                    base_dir,
+                    interactive,
+                    completed,
+                    active_tasks,
+                )?;
             } else {
-                run_dep_task(config, dep, base_dir, interactive, completed)?;
+                run_dep_task(config, dep, base_dir, interactive, completed, active_tasks)?;
             }
             completed.borrow_mut().insert(dep.clone());
         }
@@ -209,17 +226,25 @@ fn run_dependencies(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_task_core(
     config: &PlzConfig,
     task: &Task,
-    _display_name: &str,
+    display_name: &str,
     base_dir: &Path,
     interactive: bool,
     run_hooks: bool,
     extra_args: &[String],
     completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
-    run_dependencies(config, task, base_dir, interactive, completed)?;
+    if active_tasks.contains(display_name) {
+        bail!("Circular task reference: {display_name}");
+    }
+    let mut next_active = active_tasks.clone();
+    next_active.insert(display_name.to_string());
+
+    run_dependencies(config, task, base_dir, interactive, completed, &next_active)?;
 
     let work_dir = match &task.dir {
         Some(d) => base_dir.join(d),
@@ -259,6 +284,7 @@ fn run_task_core(
                         true,
                         extra_args,
                         completed,
+                        &next_active,
                     )?;
                 } else {
                     let wrapped = if extra_args.is_empty() {
@@ -279,6 +305,7 @@ fn run_task_core(
                     base_dir,
                     interactive,
                     completed,
+                    &next_active,
                 )?;
             }
         }
@@ -292,6 +319,7 @@ fn run_task_core(
                 base_dir,
                 interactive,
                 completed,
+                &next_active,
             )?;
         }
 
@@ -304,6 +332,7 @@ fn run_task_core(
                 base_dir,
                 interactive,
                 completed,
+                &next_active,
             )?;
         }
 
@@ -330,6 +359,7 @@ fn run_ref_task(
     interactive: bool,
     run_hooks: bool,
     completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
     let (task, display) = resolve_task_ref(config, task_ref)?;
     run_task_core(
@@ -341,6 +371,7 @@ fn run_ref_task(
         run_hooks,
         &[],
         completed,
+        active_tasks,
     )
 }
 
@@ -434,6 +465,7 @@ fn handle_deferred_failures(
     bail!("One or more tasks failed");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_serial_commands(
     config: &PlzConfig,
     cmds: &[String],
@@ -442,6 +474,7 @@ fn run_serial_commands(
     base_dir: &Path,
     interactive: bool,
     completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
     let mut task_results: Vec<(String, bool)> = Vec::new();
     let mut failures: Vec<DeferredFailure> = Vec::new();
@@ -452,7 +485,15 @@ fn run_serial_commands(
                 TaskRef::TopLevel(n) => n.clone(),
                 TaskRef::Group(g, t) => format!("{g}:{t}"),
             };
-            match run_ref_task(config, &task_ref, base_dir, interactive, false, completed) {
+            match run_ref_task(
+                config,
+                &task_ref,
+                base_dir,
+                interactive,
+                false,
+                completed,
+                active_tasks,
+            ) {
                 Ok(()) => task_results.push((display, true)),
                 Err(e) => {
                     task_results.push((display.clone(), false));
@@ -477,6 +518,7 @@ fn run_serial_commands(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_parallel_commands(
     config: &PlzConfig,
     cmds: &[String],
@@ -485,6 +527,7 @@ fn run_parallel_commands(
     base_dir: &Path,
     interactive: bool,
     _completed: &CompletedDeps,
+    active_tasks: &HashSet<String>,
 ) -> Result<()> {
     let mut children = Vec::new();
     let mut plz_refs: Vec<TaskRef> = Vec::new();
@@ -526,6 +569,7 @@ fn run_parallel_commands(
                         interactive,
                         false,
                         &new_completed_deps(),
+                        active_tasks,
                     )
                 });
                 (display, handle)

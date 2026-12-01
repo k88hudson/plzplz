@@ -463,7 +463,8 @@ pub fn load(path: &Path) -> Result<PlzConfig> {
 
     // Warn about unknown keys
     for warning in warn_unknown_keys(&doc) {
-        eprintln!("\x1b[33mwarning:\x1b[0m {warning}");
+        let clean_warning = crate::utils::sanitize_terminal(&warning);
+        eprintln!("\x1b[33mwarning:\x1b[0m {clean_warning}");
     }
 
     // Extract comments above [tasks.*] as descriptions (fallback when no explicit description)
@@ -681,22 +682,52 @@ fn validate_depends(config: &PlzConfig) -> Result<()> {
     Ok(())
 }
 
+fn parse_plz_ref_node_id(cmd: &str) -> Option<String> {
+    let ref_name = cmd.strip_prefix("plz:")?;
+    match ref_name.split_once(':') {
+        Some((group, task)) => Some(format!("{group}.{task}")),
+        None => Some(ref_name.to_string()),
+    }
+}
+
+fn collect_task_edges(task: &Task) -> Vec<String> {
+    let mut edges = Vec::new();
+    if let Some(ref deps) = task.depends {
+        edges.extend(deps.0.iter().cloned());
+    }
+    let cmd_lists = [
+        task.run.as_ref().map(|r| r.0.as_slice()),
+        task.run_serial.as_deref(),
+        task.run_parallel.as_deref(),
+    ];
+    for cmds in cmd_lists.into_iter().flatten() {
+        for cmd in cmds {
+            if let Some(target) = parse_plz_ref_node_id(cmd) {
+                edges.push(target);
+            }
+        }
+    }
+    edges
+}
+
 fn detect_cycles(config: &PlzConfig) -> Result<()> {
-    // Build adjacency list: node_id -> [dep_ids]
+    // Build adjacency list: node_id -> [dep_or_ref_ids]
     // node_id for top-level: task_name, for group: "group.task"
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
 
     for (name, task) in &config.tasks {
-        if let Some(ref deps) = task.depends {
-            adj.insert(name.clone(), deps.0.clone());
+        let edges = collect_task_edges(task);
+        if !edges.is_empty() {
+            adj.insert(name.clone(), edges);
         }
     }
     if let Some(ref groups) = config.taskgroup {
         for (group_name, group) in groups {
             for (task_name, task) in &group.tasks {
-                if let Some(ref deps) = task.depends {
+                let edges = collect_task_edges(task);
+                if !edges.is_empty() {
                     let key = format!("{group_name}.{task_name}");
-                    adj.insert(key, deps.0.clone());
+                    adj.insert(key, edges);
                 }
             }
         }
@@ -763,15 +794,16 @@ impl PlzConfig {
         let Ok(version) = semver::Version::parse(current) else {
             return;
         };
+        let clean_req = crate::utils::sanitize_terminal(req_str);
         let Ok(req) = semver::VersionReq::parse(req_str) else {
             eprintln!(
-                "\x1b[33mwarning:\x1b[0m [plz] version \"{req_str}\" is not a valid semver requirement"
+                "\x1b[33mwarning:\x1b[0m [plz] version \"{clean_req}\" is not a valid semver requirement"
             );
             return;
         };
         if !req.matches(&version) {
             eprintln!(
-                "\x1b[33mwarning:\x1b[0m plz {current} does not match version requirement \"{req_str}\" in plz.toml. Run `plz update` to update."
+                "\x1b[33mwarning:\x1b[0m plz {current} does not match version requirement \"{clean_req}\" in plz.toml. Run `plz update` to update."
             );
         }
     }

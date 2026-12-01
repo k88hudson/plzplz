@@ -722,6 +722,64 @@ run = "echo a"
     }
 
     #[test]
+    fn plz_ref_self_cycle_errors() {
+        let dir = TempDir::new().unwrap();
+        let path = write_config(
+            &dir,
+            r#"
+[tasks.a]
+run = "plz:a"
+"#,
+        );
+        let err = config::load(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("Circular dependency"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn plz_ref_mutual_cycle_errors() {
+        let dir = TempDir::new().unwrap();
+        let path = write_config(
+            &dir,
+            r#"
+[tasks.a]
+run_serial = ["plz:b"]
+
+[tasks.b]
+run_parallel = ["plz:a"]
+"#,
+        );
+        let err = config::load(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("Circular dependency"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn plz_ref_and_depends_combined_cycle_errors() {
+        let dir = TempDir::new().unwrap();
+        let path = write_config(
+            &dir,
+            r#"
+[tasks.a]
+depends = "b"
+run = "echo a"
+
+[tasks.b]
+run = "plz:a"
+"#,
+        );
+        let err = config::load(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("Circular dependency"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn depends_group_task_ref() {
         let dir = TempDir::new().unwrap();
         let path = write_config(
@@ -2474,6 +2532,46 @@ git_hook = "pre-commit"
         let perms = fs::metadata(&hook_path).unwrap().permissions();
         assert!(perms.mode() & 0o111 != 0, "Hook should be executable");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_force_does_not_overwrite_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        init_git_repo(&dir);
+
+        let external_target = dir.path().join("shared_hook.sh");
+        fs::write(&external_target, "#!/bin/sh\necho original\n").unwrap();
+        let hook_path = dir.path().join(".git/hooks/pre-commit");
+        symlink(&external_target, &hook_path).unwrap();
+
+        let path = write_config(
+            &dir,
+            r#"
+[tasks.lint]
+run = "cargo clippy"
+git_hook = "pre-commit"
+"#,
+        );
+        let cfg = config::load(&path).unwrap();
+        hooks::install(&cfg, dir.path(), true, false).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&external_target).unwrap(),
+            "#!/bin/sh\necho original\n"
+        );
+        assert!(
+            !fs::symlink_metadata(&hook_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::read_to_string(&hook_path)
+                .unwrap()
+                .contains("# plz:managed")
+        );
+    }
 }
 
 mod cli_tests {
@@ -2948,6 +3046,16 @@ mod utils_tests {
     fn rows_for_line_handles_zero_width_terminal() {
         assert_eq!(rows_for_line("abc", 0), 3);
     }
+
+    #[test]
+    fn sanitize_terminal_strips_csi_osc_and_controls() {
+        use plzplz::utils::sanitize_terminal;
+        assert_eq!(sanitize_terminal("hello \x1b[31mred\x1b[0m"), "hello red");
+        assert_eq!(sanitize_terminal("title\x1b]52;c;YWJj\x07end"), "titleend");
+        assert_eq!(sanitize_terminal("title\x1b]0;pwn\x1b\\end"), "titleend");
+        assert_eq!(sanitize_terminal("a\rb\nc\td"), "ab c d");
+        assert_eq!(sanitize_terminal("build 🚀"), "build 🚀");
+    }
 }
 
 mod healthcheck_tests {
@@ -3133,6 +3241,73 @@ mod healthcheck_tests {
         let files = collect_files(dir.path()).unwrap();
         let result = plzplz::healthcheck::detect_private_key::run(dir.path(), &files).unwrap();
         assert!(!result.passed);
+    }
+
+    #[test]
+    fn private_key_putty_v3_detected() {
+        let dir = TempDir::new().unwrap();
+        git_init(&dir);
+        fs::write(
+            dir.path().join("key3.ppk"),
+            "PuTTY-User-Key-File-3: ssh-ed25519\ndata\n", // plz:ignore private-key
+        )
+        .unwrap();
+        git_add_commit(&dir);
+
+        let files = collect_files(dir.path()).unwrap();
+        let result = plzplz::healthcheck::detect_private_key::run(dir.path(), &files).unwrap();
+        assert!(!result.passed);
+    }
+
+    #[test]
+    fn staged_private_key_detected_even_when_working_tree_cleaned() {
+        let dir = TempDir::new().unwrap();
+        git_init(&dir);
+        fs::write(dir.path().join("clean.txt"), "hello\n").unwrap();
+        git_add_commit(&dir);
+
+        // Stage a private key, then clean the working tree without re-staging
+        let key_path = dir.path().join("secret.pem");
+        fs::write(
+            &key_path,
+            "-----BEGIN RSA PRIVATE KEY-----\ndata\n", // plz:ignore private-key
+        )
+        .unwrap();
+        process::Command::new("git")
+            .args(["add", "secret.pem"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        fs::write(&key_path, "clean content\n").unwrap();
+
+        let staged = plzplz::healthcheck::collect_staged_files(dir.path()).unwrap();
+        let result = plzplz::healthcheck::detect_private_key::run(dir.path(), &staged).unwrap();
+        assert!(
+            !result.passed,
+            "staged private key must be detected even if working tree was cleaned"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_skipped_by_healthcheck_content_checks() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        git_init(&dir);
+
+        let outside_key = outside.path().join("outside.pem");
+        fs::write(
+            &outside_key,
+            "-----BEGIN RSA PRIVATE KEY-----\ndata\n", // plz:ignore private-key
+        )
+        .unwrap();
+        symlink(&outside_key, dir.path().join("linked.pem")).unwrap();
+        git_add_commit(&dir);
+
+        let files = collect_files(dir.path()).unwrap();
+        let result = plzplz::healthcheck::detect_private_key::run(dir.path(), &files).unwrap();
+        assert!(result.passed, "symlinks should not be followed");
     }
 
     #[test]

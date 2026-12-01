@@ -11,11 +11,7 @@ pub fn run(base_dir: &Path, files: &[FileEntry]) -> Result<CheckResult> {
         if file.is_binary {
             continue;
         }
-        let path = base_dir.join(&file.path);
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = file.read_bytes(base_dir) else {
             continue;
         };
         if bytes.is_empty() {
